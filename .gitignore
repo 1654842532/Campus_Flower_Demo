@@ -1,0 +1,17 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 数据集和权重文件 (绝对不能传)
+data/
+weights/
+*.pth
+*.pt
+
+# 虚拟环境与 IDE 配置文件
+.env
+.vscode/
+.idea/
+
+# SAM 2 源码文件夹 (让同学自己拉取官方的)
+sam2-main/
