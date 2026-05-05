@@ -6,31 +6,39 @@ import cv2
 import numpy as np
 from PIL import Image
 import json
-
-# 尝试导入 SAM 2，如果报错请联系我
-try:
-    from sam2.build_sam import build_sam2
-    from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
-except ImportError:
-    print("⚠️ 警告: SAM 2 未正确安装。")
+from ultralytics import YOLOWorld  # 导入免训练的 YOLO-World
+from sam2.build_sam import build_sam2
+from sam2.sam2_image_predictor import SAM2ImagePredictor
 
 # ==========================================
-# 1. 全局配置与模型加载
+# 1. 初始化所有模型
 # ==========================================
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f"🚀 正在使用设备: {DEVICE}")
 
-# --- 加载分类模型 ---
-print("正在加载你的花草分类模型...")
-classifier = models.convnext_tiny(weights=None) # 不下载预训练权重了，用我们自己训练的
+# --- 加载 YOLO-World (开放词汇检测) ---
+print("正在加载 YOLO-World 开放词汇检测模型...")
+# 自动下载小型预训练权重，速度快精度高
+# 明确告诉代码去 weights 文件夹下找本地文件，彻底阻断联网下载
+yolo_model = YOLOWorld("weights/yolov8s-world.pt")
+# 核心魔法：直接用自然语言告诉它我们要找什么！
+yolo_model.set_classes(["flower"]) 
+
+# --- 加载 SAM 2.1 模型 ---
+print("正在加载 SAM 2.1 智能分割模型...")
+sam2_checkpoint = "weights/sam2.1_hiera_small.pt"
+model_cfg = "configs/sam2.1/sam2.1_hiera_s.yaml"
+sam2_model = build_sam2(model_cfg, sam2_checkpoint, device=DEVICE)
+sam2_predictor = SAM2ImagePredictor(sam2_model) 
+
+# --- 加载 ConvNeXt 分类模型 ---
+print("正在加载 花草品种分类模型...")
+classifier = models.convnext_tiny(weights=None)
 n_inputs = classifier.classifier[2].in_features
 classifier.classifier[2] = nn.Linear(n_inputs, 102) 
-# 加载你刚才训练好的最佳权重
 classifier.load_state_dict(torch.load("best_flower_model.pth", map_location=DEVICE))
 classifier = classifier.to(DEVICE)
 classifier.eval()
 
-# 分类模型的图像预处理 (必须和验证集一致)
 preprocess = transforms.Compose([
     transforms.Resize(256),
     transforms.CenterCrop(224),
@@ -38,114 +46,103 @@ preprocess = transforms.Compose([
     transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
 ])
 
-# 加载类别名称 (这里做个简单的兜底，如果没有 json 文件就直接显示序号)
 try:
     with open('cat_to_name.json', 'r', encoding='utf-8') as f:
         cat_to_name = json.load(f)
 except FileNotFoundError:
     cat_to_name = {str(i): f"类别 {i}" for i in range(102)}
 
-# --- 加载 SAM 2 分割模型 ---
-print("正在加载 SAM 2 分割模型...")
-sam2_checkpoint = "weights/sam2.1_hiera_small.pt"
-model_cfg = "configs/sam2.1/sam2.1_hiera_s.yaml"
-sam2_model = build_sam2(model_cfg, sam2_checkpoint, device=DEVICE)
-mask_generator = SAM2AutomaticMaskGenerator(sam2_model)
-print("✅ 所有模型加载完毕！")
-
 
 # ==========================================
-# 2. 核心流水线逻辑 (分割 -> 裁剪 -> 分类)
+# 2. 核心大一统流水线
 # ==========================================
 def process_pipeline(image_pil):
-    # 将 PIL 图像转为 OpenCV 格式 (SAM 2 需要的格式)
     image_cv = np.array(image_pil)
     image_rgb = cv2.cvtColor(image_cv, cv2.COLOR_BGR2RGB)
     
-    # 步骤 1: 使用 SAM 2 生成所有 Mask
-    masks = mask_generator.generate(image_rgb)
+    final_image = image_rgb.copy()
+    result_text = ""
     
-    if len(masks) == 0:
-        return "未检测到任何物体", image_pil
+    # 步骤 1：YOLO-World 零样本检测 "flower"
+    # conf=0.1 稍微降低阈值，确保能抓到尽可能多的花，反正有分类器兜底
+    yolo_results = yolo_model.predict(image_rgb, conf=0.1) 
+    boxes = yolo_results[0].boxes.xyxy.cpu().numpy() 
     
-    # 步骤 2: 启发式筛选最像花朵的 Mask (这里简单取面积最大且靠近中心的物体)
-    # 实际应用中，你可以根据面积占比来过滤掉整个背景的 Mask
-    best_mask = None
-    max_area = 0
-    img_area = image_rgb.shape[0] * image_rgb.shape[1]
+    if len(boxes) == 0:
+        return image_pil, "YOLO-World 未检测到任何花朵目标。"
     
-    for mask in masks:
-        area = mask['area']
-        # 过滤掉超过图片总面积 90% 的 Mask (大概率是背景)
-        if area > max_area and area < img_area * 0.9: 
-            max_area = area
-            best_mask = mask['segmentation']
+    # 告诉 SAM 2 我们要处理这张图了
+    sam2_predictor.set_image(image_rgb)
+    
+    for i, box in enumerate(boxes):
+        x1, y1, x2, y2 = map(int, box)
+        
+        # 步骤 2：把 YOLO-World 找出的框，喂给 SAM 2 抠图
+        masks, scores, _ = sam2_predictor.predict(
+            box=np.array([x1, y1, x2, y2]),
+            multimask_output=False 
+        )
+        best_mask = masks[0]
+        
+        # 可视化：绿色半透明 Mask
+        color = np.array([50, 205, 50], dtype=np.uint8) 
+        mask_overlay = np.where(best_mask[..., None], color, final_image)
+        final_image = cv2.addWeighted(final_image, 0.6, mask_overlay, 0.4, 0)
+        
+        # 步骤 3：背景置黑并裁剪，送去分类
+        mask_3d = np.repeat(best_mask[:, :, np.newaxis], 3, axis=2)
+        isolated_img = np.where(mask_3d, image_rgb, 0).astype(np.uint8)
+        
+        cropped_plant_cv = isolated_img[y1:y2, x1:x2]
+        if cropped_plant_cv.size == 0: continue 
             
-    if best_mask is None:
-        best_mask = masks[0]['segmentation'] # 兜底方案
+        cropped_pil = Image.fromarray(cropped_plant_cv)
+        input_tensor = preprocess(cropped_pil).unsqueeze(0).to(DEVICE)
+        
+        with torch.no_grad():
+            outputs = classifier(input_tensor)
+            prob = torch.nn.functional.softmax(outputs[0], dim=0)
+            
+        top1_prob, top1_catid = torch.topk(prob, 1)
+        cat_id = str(top1_catid.item() + 1) if str(top1_catid.item() + 1) in cat_to_name else str(top1_catid.item())
+        class_name = cat_to_name.get(cat_id, f"类别 {cat_id}")
+        confidence = top1_prob.item()
+        
+        # 可视化：画边界框
+        cv2.rectangle(final_image, (x1, y1), (x2, y2), (255, 0, 0), 3)
+        result_text += f"目标 #{i+1}: {class_name} (置信度: {confidence*100:.1f}%)\n"
 
-    # 步骤 3: 抠图 (背景置黑)
-    mask_3d = np.repeat(best_mask[:, :, np.newaxis], 3, axis=2)
-    isolated_img = np.where(mask_3d, image_rgb, 0).astype(np.uint8)
-    
-    # 找到物体的边界框并裁剪出来，送给分类器
-    coords = np.argwhere(best_mask)
-    y0, x0 = coords.min(axis=0)
-    y1, x1 = coords.max(axis=0)
-    cropped_plant_cv = isolated_img[y0:y1, x0:x1]
-    
-    # 转回 PIL 格式供分类器使用
-    cropped_pil = Image.fromarray(cropped_plant_cv)
-    
-    # 步骤 4: 送入你的分类模型
-    input_tensor = preprocess(cropped_pil).unsqueeze(0).to(DEVICE)
-    with torch.no_grad():
-        outputs = classifier(input_tensor)
-        probabilities = torch.nn.functional.softmax(outputs[0], dim=0)
-        
-    # 获取 Top-5 预测结果
-    top5_prob, top5_catid = torch.topk(probabilities, 5)
-    
-    # 组装返回给前端的数据
-    result_dict = {}
-    for i in range(5):
-        prob = top5_prob[i].item()
-        # Oxford 102 的文件夹索引通常从 1 开始，我们需要映射一下
-        cat_id = str(top5_catid[i].item() + 1) if str(top5_catid[i].item() + 1) in cat_to_name else str(top5_catid[i].item())
-        name = cat_to_name.get(cat_id, f"类别 {cat_id}")
-        result_dict[name] = prob
-        
-    return result_dict, cropped_pil
+    final_image_pil = Image.fromarray(final_image)
+    return final_image_pil, result_text
 
 
 # ==========================================
-# 3. 搭建 Gradio 可视化界面
+# 3. Gradio 界面
 # ==========================================
 with gr.Blocks(theme=gr.themes.Soft()) as demo:
     gr.Markdown(
         """
         <div style="text-align: center;">
-        <h1>🌸 校园花草智能分割与识别系统</h1>
-        <p>基于 <b>SAM 2 (Segment Anything)</b> 与 <b>ConvNeXt (迁移学习)</b> 联合驱动</p>
+        <h1>🌸 校园花草智能分割与识别系统 (终极版)</h1>
+        <p>架构：<b>YOLO-World (开放词汇检测)</b> + <b>SAM 2.1 (精细分割)</b> + <b>ConvNeXt (百类细分)</b></p>
         </div>
         """
     )
     
     with gr.Row():
         with gr.Column(scale=1):
-            input_image = gr.Image(type="pil", label="1. 上传实拍花草图片")
-            submit_btn = gr.Button("🚀 启动智能流水线 (抠图+识别)", variant="primary")
+            input_image = gr.Image(type="pil", label="上传包含多朵花草的照片")
+            submit_btn = gr.Button("🚀 执行大一统流水线", variant="primary")
             
         with gr.Column(scale=1):
-            output_crop = gr.Image(type="pil", label="2. SAM 2 智能抠图结果")
-            output_label = gr.Label(num_top_classes=5, label="3. 分类模型预测结果")
+            output_image = gr.Image(type="pil", label="流水线处理结果 (定位框 + 抠图掩膜)")
+            output_text = gr.Textbox(label="详细分类报告", lines=5)
             
     submit_btn.click(
         fn=process_pipeline,
         inputs=input_image,
-        outputs=[output_label, output_crop]
+        outputs=[output_image, output_text]
     )
 
 if __name__ == "__main__":
-    print("🌐 正在启动 Web 服务...")
     demo.launch(server_name="0.0.0.0", server_port=7860, share=True)
