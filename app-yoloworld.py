@@ -17,10 +17,9 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # --- 加载 YOLO-World (开放词汇检测) ---
 print("正在加载 YOLO-World 开放词汇检测模型...")
-# 自动下载小型预训练权重，速度快精度高
-# 明确告诉代码去 weights 文件夹下找本地文件，彻底阻断联网下载
+# 去 weights 文件夹下找本地文件
 yolo_model = YOLOWorld("weights/yolov8s-world.pt")
-# 核心魔法：直接用自然语言告诉它我们要找什么！
+# 直接用自然语言告诉它我们要找什么
 yolo_model.set_classes(["flower"]) 
 
 # --- 加载 SAM 2.1 模型 ---

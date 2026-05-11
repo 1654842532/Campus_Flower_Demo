@@ -3,15 +3,20 @@ __pycache__/
 *.py[cod]
 
 # 数据集和权重文件 (绝对不能传)
+# 拦截大文件和数据集
 data/
 weights/
 *.pth
 *.pt
+*.safetensors
+*.zip
+*.gz
 
 # 虚拟环境与 IDE 配置文件
 .env
 .vscode/
 .idea/
 
-# SAM 2 源码文件夹 (让同学自己拉取官方的)
+# SAM 2 源码文件夹
 sam2-main/
+sam3-main/
